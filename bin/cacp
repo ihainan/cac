@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# cacp — Claude Code launcher with isolated config and forced HTTP proxy.
+#
+# Does NOT shadow the system `claude` command. The system `claude` (and any
+# ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN exported in your shell) continues
+# to work exactly as before. cacp only affects what runs inside `cacp`.
+
+set -e
+
+CACP_VERSION="0.1.0"
+CACP_HOME="${CACP_HOME:-$HOME/.cac-proxy}"
+CACP_CONFIG="$CACP_HOME/config"
+CACP_CLAUDE_DIR="$CACP_HOME/.claude"
+
+# ── styling (only when stdout is a tty) ───────────────────────────
+if [[ -t 1 ]]; then
+    _red()    { printf '\033[31m%s\033[0m' "$1"; }
+    _green()  { printf '\033[32m%s\033[0m' "$1"; }
+    _yellow() { printf '\033[33m%s\033[0m' "$1"; }
+    _dim()    { printf '\033[2m%s\033[0m' "$1"; }
+    _bold()   { printf '\033[1m%s\033[0m' "$1"; }
+else
+    _red()    { printf '%s' "$1"; }
+    _green()  { printf '%s' "$1"; }
+    _yellow() { printf '%s' "$1"; }
+    _dim()    { printf '%s' "$1"; }
+    _bold()   { printf '%s' "$1"; }
+fi
+
+_die()  { echo "[cacp] $(_red 'error:') $*" >&2; exit 1; }
+_warn() { echo "[cacp] $(_yellow 'warning:') $*" >&2; }
+_info() { echo "[cacp] $*"; }
+
+# ── config IO ─────────────────────────────────────────────────────
+
+_ensure_home() {
+    mkdir -p "$CACP_HOME" "$CACP_CLAUDE_DIR"
+}
+
+# _read_config_value <key> → prints value (or empty)
+_read_config_value() {
+    local key="$1"
+    [[ -f "$CACP_CONFIG" ]] || return 0
+    awk -F= -v k="$key" '
+        $1 == k {
+            sub(/^[^=]+=/, "")
+            gsub(/^[ \t]+|[ \t]+$/, "")
+            print
+            exit
+        }
+    ' "$CACP_CONFIG"
+}
+
+# _write_config_value <key> <value> — upserts the entry, preserves order
+_write_config_value() {
+    local key="$1" value="$2"
+    _ensure_home
+    local tmp
+    tmp=$(mktemp)
+    if [[ -f "$CACP_CONFIG" ]]; then
+        awk -F= -v k="$key" -v v="$value" '
+            BEGIN { done = 0 }
+            $1 == k { print k "=" v; done = 1; next }
+            { print }
+            END { if (!done) print k "=" v }
+        ' "$CACP_CONFIG" > "$tmp"
+    else
+        echo "${key}=${value}" > "$tmp"
+    fi
+    mv "$tmp" "$CACP_CONFIG"
+    chmod 600 "$CACP_CONFIG"
+}
+
+# ── proxy helpers ─────────────────────────────────────────────────
+
+# _parse_proxy_hostport <url> → "host:port" (defaults port from scheme)
+_parse_proxy_hostport() {
+    local url="$1"
+    local scheme="${url%%://*}"
+    local rest="${url#*://}"
+    rest="${rest##*@}"     # drop user:pass@
+    rest="${rest%%/*}"     # drop trailing path
+    if [[ "$rest" != *:* ]]; then
+        case "$scheme" in
+            http)  rest="${rest}:80" ;;
+            https) rest="${rest}:443" ;;
+        esac
+    fi
+    echo "$rest"
+}
+
+# _proxy_tcp_probe <host:port> → 0 reachable, 1 unreachable
+# Uses bash /dev/tcp with a 3-second timeout via `timeout` when available.
+_proxy_tcp_probe() {
+    local hp="$1"
+    local host="${hp%%:*}"
+    local port="${hp##*:}"
+    [[ -n "$host" && -n "$port" ]] || return 1
+    # Pass host/port as positional args so they are not interpolated into the
+    # bash -c command string — defends against odd characters from the config.
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$host" "$port" 2>/dev/null
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$host" "$port" 2>/dev/null
+    else
+        (echo >/dev/tcp/"$host"/"$port") 2>/dev/null
+    fi
+}
+
+# ── claude binary resolution ──────────────────────────────────────
+
+# Picks claude_bin from config first, then PATH. Never returns cacp itself.
+_resolve_claude_bin() {
+    local from_config
+    from_config=$(_read_config_value claude_bin)
+    if [[ -n "$from_config" ]]; then
+        [[ -x "$from_config" ]] || return 1
+        echo "$from_config"
+        return 0
+    fi
+    local self_path="$0"
+    if command -v readlink >/dev/null 2>&1; then
+        self_path=$(readlink -f "$0" 2>/dev/null || echo "$0")
+    fi
+    local IFS=:
+    for p in $PATH; do
+        [[ -z "$p" ]] && continue
+        if [[ -x "$p/claude" ]]; then
+            local cand="$p/claude"
+            local cand_real="$cand"
+            if command -v readlink >/dev/null 2>&1; then
+                cand_real=$(readlink -f "$cand" 2>/dev/null || echo "$cand")
+            fi
+            [[ "$cand_real" == "$self_path" ]] && continue
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ── subcommands ───────────────────────────────────────────────────
+
+cmd_version() {
+    echo "cacp $CACP_VERSION"
+}
+
+cmd_help() {
+    cat <<'EOF'
+cacp — Claude Code launcher with isolated config and forced HTTP proxy.
+
+USAGE
+  cacp [CLAUDE_ARGS...]        Launch Claude Code with cacp config + proxy
+  cacp init                    First-time setup wizard
+  cacp set proxy <url>         Update the configured proxy
+  cacp set claude-bin <path>   Override path to the real `claude` binary
+  cacp check                   Diagnose config, proxy, and binary
+  cacp config                  Show config file path and contents
+  cacp help                    This help (also -h, --help)
+  cacp version                 Show version (also -v, --version)
+
+CONFIG
+  ~/.cac-proxy/config          proxy=http://user:pass@host:port
+                               claude_bin=/usr/local/bin/claude   (optional)
+
+  ~/.cac-proxy/.claude/        Isolated CLAUDE_CONFIG_DIR — separate from
+                               your normal ~/.claude. First launch requires
+                               `/login` (OAuth) inside Claude Code.
+
+BEHAVIOR
+  - The system `claude` command is not modified or shadowed.
+  - On launch, cacp unsets ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN /
+    ANTHROPIC_API_KEY so relay env vars from your shell do not leak in.
+  - HTTPS_PROXY / HTTP_PROXY / ALL_PROXY are exported from the configured
+    proxy. NO_PROXY covers localhost and loopback.
+  - Pre-flight TCP probe: if the proxy is unreachable, cacp refuses to start.
+EOF
+}
+
+cmd_init() {
+    _ensure_home
+    echo "$(_bold 'cacp init') — first time setup"
+    echo
+    local existing
+    existing=$(_read_config_value proxy)
+    if [[ -n "$existing" ]]; then
+        echo "current proxy: $existing"
+        printf "overwrite? [y/N] "
+        read -r ans
+        [[ "$ans" =~ ^[Yy]$ ]] || { echo "aborted"; return 0; }
+    fi
+    printf "HTTP proxy URL (e.g. http://user:pass@127.0.0.1:7890): "
+    local proxy
+    read -r proxy
+    [[ -n "$proxy" ]] || _die "proxy URL cannot be empty"
+    [[ "$proxy" =~ ^https?:// ]] || _die "proxy must start with http:// or https://"
+    local hp
+    hp=$(_parse_proxy_hostport "$proxy")
+    if _proxy_tcp_probe "$hp"; then
+        echo "  $(_green '✓') $hp reachable"
+    else
+        _warn "$hp unreachable — saved anyway, but cacp will refuse to launch until it works"
+    fi
+    _write_config_value proxy "$proxy"
+    _info "saved → $CACP_CONFIG"
+    echo
+    echo "next: run $(_bold cacp) to start Claude Code."
+}
+
+cmd_set() {
+    local key="${1:-}"
+    local value="${2:-}"
+    case "$key" in
+        proxy)
+            [[ -n "$value" ]] || _die "usage: cacp set proxy <url>"
+            [[ "$value" =~ ^https?:// ]] || _die "proxy must start with http:// or https://"
+            _write_config_value proxy "$value"
+            _info "proxy → $value"
+            ;;
+        claude-bin|claude_bin)
+            [[ -n "$value" ]] || _die "usage: cacp set claude-bin <path>"
+            [[ -x "$value" ]] || _warn "$value is not executable; saving anyway"
+            _write_config_value claude_bin "$value"
+            _info "claude_bin → $value"
+            ;;
+        ""|help|-h|--help) cmd_help ;;
+        *) _die "unknown key '$key' (valid: proxy, claude-bin)" ;;
+    esac
+}
+
+cmd_check() {
+    local problems=()
+    echo "$(_bold cacp) $CACP_VERSION"
+    echo
+
+    if [[ -f "$CACP_CONFIG" ]]; then
+        echo "  $(_green '✓') config        $CACP_CONFIG"
+    else
+        echo "  $(_red '✗') config        $CACP_CONFIG (missing — run 'cacp init')"
+        problems+=("config missing")
+    fi
+
+    if [[ -d "$CACP_CLAUDE_DIR" ]]; then
+        echo "  $(_green '✓') config_dir    $CACP_CLAUDE_DIR"
+    else
+        echo "  $(_yellow '⚠') config_dir    $CACP_CLAUDE_DIR (will be created on first launch)"
+    fi
+
+    local proxy
+    proxy=$(_read_config_value proxy)
+    if [[ -n "$proxy" ]]; then
+        local hp
+        hp=$(_parse_proxy_hostport "$proxy")
+        if _proxy_tcp_probe "$hp"; then
+            echo "  $(_green '✓') proxy         $hp reachable"
+        else
+            echo "  $(_red '✗') proxy         $hp unreachable"
+            problems+=("proxy unreachable")
+        fi
+    else
+        echo "  $(_red '✗') proxy         (not configured — run 'cacp init')"
+        problems+=("proxy not configured")
+    fi
+
+    local claude_bin
+    if claude_bin=$(_resolve_claude_bin); then
+        echo "  $(_green '✓') claude        $claude_bin"
+    else
+        echo "  $(_red '✗') claude        not found on PATH or in config"
+        problems+=("claude binary not found")
+    fi
+
+    local leaks=()
+    [[ -n "${ANTHROPIC_BASE_URL:-}" ]]   && leaks+=("ANTHROPIC_BASE_URL")
+    [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]] && leaks+=("ANTHROPIC_AUTH_TOKEN")
+    [[ -n "${ANTHROPIC_API_KEY:-}" ]]    && leaks+=("ANTHROPIC_API_KEY")
+    if (( ${#leaks[@]} > 0 )); then
+        echo "  $(_dim 'ℹ') shell env     $(_dim "${leaks[*]} present — cacp will unset on launch")"
+    fi
+
+    echo
+    if (( ${#problems[@]} > 0 )); then
+        echo "$(_red FAIL) (${#problems[@]} problem(s))"
+        return 1
+    fi
+    echo "$(_green OK)"
+}
+
+cmd_config() {
+    echo "$CACP_CONFIG"
+    if [[ -f "$CACP_CONFIG" ]]; then
+        echo
+        cat "$CACP_CONFIG"
+    fi
+}
+
+cmd_launch() {
+    _ensure_home
+
+    [[ -f "$CACP_CONFIG" ]] || _die "no config — run 'cacp init' first"
+
+    local proxy
+    proxy=$(_read_config_value proxy)
+    [[ -n "$proxy" ]] || _die "no proxy configured — run 'cacp init' or 'cacp set proxy <url>'"
+    [[ "$proxy" =~ ^https?:// ]] || _die "invalid proxy URL: $proxy"
+
+    local hp
+    hp=$(_parse_proxy_hostport "$proxy")
+    _proxy_tcp_probe "$hp" || _die "proxy $hp unreachable, refusing to start. run 'cacp check' to diagnose"
+
+    local claude_bin
+    claude_bin=$(_resolve_claude_bin) \
+        || _die "claude binary not found on PATH or in config (set with 'cacp set claude-bin <path>')"
+
+    export CLAUDE_CONFIG_DIR="$CACP_CLAUDE_DIR"
+
+    unset ANTHROPIC_BASE_URL
+    unset ANTHROPIC_AUTH_TOKEN
+    unset ANTHROPIC_API_KEY
+
+    export HTTPS_PROXY="$proxy"
+    export HTTP_PROXY="$proxy"
+    export ALL_PROXY="$proxy"
+    export NO_PROXY="localhost,127.0.0.1,::1"
+
+    exec "$claude_bin" "$@"
+}
+
+# ── dispatch ──────────────────────────────────────────────────────
+
+main() {
+    if [[ $# -eq 0 ]]; then
+        cmd_launch
+        return
+    fi
+    case "$1" in
+        -h|--help|help)         shift; cmd_help "$@" ;;
+        -v|--version|version)   shift; cmd_version "$@" ;;
+        init)                   shift; cmd_init "$@" ;;
+        set)                    shift; cmd_set "$@" ;;
+        check)                  shift; cmd_check "$@" ;;
+        config)                 shift; cmd_config "$@" ;;
+        *)                      cmd_launch "$@" ;;
+    esac
+}
+
+main "$@"
