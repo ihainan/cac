@@ -12,6 +12,10 @@ CACP_HOME="${CACP_HOME:-$HOME/.cac-proxy}"
 CACP_CONFIG="$CACP_HOME/config"
 CACP_CLAUDE_DIR="$CACP_HOME/.claude"
 
+# Always-bypassed destinations: localhost/loopback + RFC1918 private LAN,
+# link-local and CGNAT ranges, plus *.local mDNS names.
+CACP_NO_PROXY_DEFAULT="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,*.local"
+
 # ── styling (only when stdout is a tty) ───────────────────────────
 if [[ -t 1 ]]; then
     _red()    { printf '\033[31m%s\033[0m' "$1"; }
@@ -154,6 +158,8 @@ USAGE
   cacp init                    First-time setup wizard
   cacp set proxy <url>         Update the configured proxy
   cacp set claude-bin <path>   Override path to the real `claude` binary
+  cacp set no-proxy <list>     Extra NO_PROXY entries (comma-separated),
+                               appended to the built-in LAN defaults
   cacp check                   Diagnose config, proxy, and binary
   cacp config                  Show config file path and contents
   cacp help                    This help (also -h, --help)
@@ -162,6 +168,7 @@ USAGE
 CONFIG
   ~/.cac-proxy/config          proxy=http://user:pass@host:port
                                claude_bin=/usr/local/bin/claude   (optional)
+                               no_proxy=zgci.org,.zgci.org        (optional)
 
   ~/.cac-proxy/.claude/        Isolated CLAUDE_CONFIG_DIR — separate from
                                your normal ~/.claude. First launch requires
@@ -172,7 +179,9 @@ BEHAVIOR
   - On launch, cacp unsets ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN /
     ANTHROPIC_API_KEY so relay env vars from your shell do not leak in.
   - HTTPS_PROXY / HTTP_PROXY / ALL_PROXY are exported from the configured
-    proxy. NO_PROXY covers localhost and loopback.
+    proxy. NO_PROXY covers localhost, loopback and private LAN ranges
+    (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, *.local), plus
+    any entries from `cacp set no-proxy`.
   - Pre-flight TCP probe: if the proxy is unreachable, cacp refuses to start.
 EOF
 }
@@ -223,8 +232,13 @@ cmd_set() {
             _write_config_value claude_bin "$value"
             _info "claude_bin → $value"
             ;;
+        no-proxy|no_proxy)
+            [[ -n "$value" ]] || _die "usage: cacp set no-proxy <host[,host...]>"
+            _write_config_value no_proxy "$value"
+            _info "no_proxy → $value"
+            ;;
         ""|help|-h|--help) cmd_help ;;
-        *) _die "unknown key '$key' (valid: proxy, claude-bin)" ;;
+        *) _die "unknown key '$key' (valid: proxy, claude-bin, no-proxy)" ;;
     esac
 }
 
@@ -321,7 +335,15 @@ cmd_launch() {
     export HTTPS_PROXY="$proxy"
     export HTTP_PROXY="$proxy"
     export ALL_PROXY="$proxy"
-    export NO_PROXY="localhost,127.0.0.1,::1"
+
+    # localhost/loopback + private LAN ranges are always bypassed; any extra
+    # entries from the optional `no_proxy` config key are appended.
+    local no_proxy_val="$CACP_NO_PROXY_DEFAULT"
+    local no_proxy_extra
+    no_proxy_extra=$(_read_config_value no_proxy)
+    [[ -n "$no_proxy_extra" ]] && no_proxy_val="$no_proxy_val,$no_proxy_extra"
+    export NO_PROXY="$no_proxy_val"
+    export no_proxy="$NO_PROXY"
 
     exec "$claude_bin" "$@"
 }
